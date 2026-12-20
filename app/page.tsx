@@ -52,6 +52,7 @@ const EcoVision = () => {
   const [selectedImage, setSelectedImage] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<any>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [photoError, setPhotoError] = useState<string | null>(null);
   const [showTip, setShowTip] = useState(true);
   const [stats, setStats] = useState({
     itemsRecycled: 0,
@@ -68,14 +69,14 @@ const EcoVision = () => {
 
     try {
       setIsAnalyzing(true);
+      setAnalysis(null);
+      setPhotoError(null);
       setSelectedImage(URL.createObjectURL(file));
 
       // Convert file to ImageData
       const imageData = await getImageDataFromFile(file);
-      console.log(imageData)
       // Classify the image
       const result = await classifyImage(imageData);
-      console.log(result)
       // Update analysis state
       setAnalysis({
         type: result.category,
@@ -96,7 +97,7 @@ const EcoVision = () => {
       }
     } catch (err) {
       console.error('Error processing image:', err);
-      // Handle error appropriately
+      setPhotoError('This photo could not be checked. Try another one.');
     } finally {
       setIsAnalyzing(false);
     }
@@ -157,7 +158,7 @@ const EcoVision = () => {
                         <div className="absolute inset-0 bg-black/50 flex items-center justify-center">
                           <div className="text-white text-center">
                             <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-white mx-auto mb-2"></div>
-                            <p>Analyzing image...</p>
+                            <p>{modelLoading ? 'Getting the scanner ready...' : 'Analyzing image...'}</p>
                           </div>
                         </div>
                       )}
@@ -202,7 +203,12 @@ const EcoVision = () => {
               </CardTitle>
             </CardHeader>
             <CardContent>
-              {analysis ? (
+              {modelError || photoError ? (
+                <Alert role="alert" className="bg-yellow-50 border-yellow-200">
+                  <AlertCircle className="w-5 h-5 text-yellow-600" />
+                  <AlertDescription>{modelError ?? photoError}</AlertDescription>
+                </Alert>
+              ) : analysis ? (
                 <div className="space-y-4">
                   <Alert className={analysis.recyclable ? "bg-green-50 border-green-200" : "bg-yellow-50 border-yellow-200"}>
                     <div className="flex items-start gap-3">
