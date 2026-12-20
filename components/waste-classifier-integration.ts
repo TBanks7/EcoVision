@@ -1,11 +1,10 @@
 "use client";
 
 import * as tf from '@tensorflow/tfjs';
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 
-// Types remain the same
 interface WasteClassification {
-  category: string;
+  category: (typeof LABELS)[number];
   confidence: number;
   details: {
     recyclable: boolean;
@@ -14,12 +13,14 @@ interface WasteClassification {
   };
 }
 
-const CATEGORY_MAPPING = {
-  0: 'paper',
-  1: 'containers',
-  2: 'compost',
-  3: 'waste'
-} as const;
+// The model's output order: the alphabetical order of the training folders.
+// Keep it the same as LABELS in training/train_model.py.
+const LABELS = ['compost', 'containers', 'paper', 'waste'] as const;
+
+const MODEL_URL = '/models/waste_classifier/model.json';
+const INPUT_SIZE = 224;
+// Phone photos are first shrunk to about the size of the training photos.
+const MAX_PHOTO_SIDE = 512;
 
 const CATEGORY_DETAILS = {
   paper: {
@@ -48,133 +49,62 @@ const CATEGORY_DETAILS = {
   }
 } as const;
 
+let modelPromise: Promise<tf.GraphModel> | null = null;
+
+const loadModel = () => {
+  modelPromise ??= (async () => {
+    await tf.ready();
+    const model = await tf.loadGraphModel(MODEL_URL);
+    // The first prediction is slow, so do it before the user is waiting for one.
+    const warmup = tf.tidy(() => model.predict(tf.zeros([1, INPUT_SIZE, INPUT_SIZE, 3])) as tf.Tensor);
+    await warmup.data();
+    warmup.dispose();
+    return model;
+  })().catch((err) => {
+    modelPromise = null; // let the next attempt try again
+    throw err;
+  });
+  return modelPromise;
+};
+
 export const useWasteClassifier = () => {
-  const [model, setModel] = useState<tf.LayersModel | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    initializeModel();
+    loadModel()
+      .catch((err) => {
+        console.error('Error loading model:', err);
+        setError('The waste scanner could not load. Check your connection, then try a photo again.');
+      })
+      .finally(() => setIsLoading(false));
   }, []);
 
-  const initializeModel = async () => {
-    try {
-      await tf.ready();
-      const model = createAndTrainModel();
-      setModel(model);
-      setIsLoading(false);
-    } catch (err) {
-      console.error('Error initializing model:', err);
-      setError('Failed to initialize model');
-      setIsLoading(false);
-    }
-  };
-
-  const createAndTrainModel = () => {
-    // Create a model that expects image input
-    const model = tf.sequential();
-    
-    // Add layers that can handle image input (224x224x3)
-    model.add(tf.layers.conv2d({
-      inputShape: [224, 224, 3],
-      kernelSize: 3,
-      filters: 32,
-      activation: 'relu'
-    }));
-    model.add(tf.layers.maxPooling2d({ poolSize: 2 }));
-    
-    model.add(tf.layers.conv2d({
-      kernelSize: 3,
-      filters: 64,
-      activation: 'relu'
-    }));
-    model.add(tf.layers.maxPooling2d({ poolSize: 2 }));
-    
-    // Flatten the 2D image to 1D array
-    model.add(tf.layers.flatten());
-    
-    // Dense layers for classification
-    model.add(tf.layers.dense({ units: 128, activation: 'relu' }));
-    model.add(tf.layers.dropout({ rate: 0.5 }));
-    model.add(tf.layers.dense({ units: 4, activation: 'softmax' })); // 4 classes
-
-    // Compile the model
-    model.compile({
-      optimizer: 'adam',
-      loss: 'categoricalCrossentropy',
-      metrics: ['accuracy']
-    });
-
-    return model;
-  };
-
-  const preprocessImage = async (imageData: ImageData): Promise<tf.Tensor4D> => {
-    return tf.tidy(() => {
-      console.log('Original image tensor shape:', imageData.data.length);
-      
-      // Convert to tensor
-      const tensor = tf.browser.fromPixels(imageData);
-      console.log('Image tensor shape:', tensor.shape);
-      
-      // Resize to match model input size
-      const resized = tf.image.resizeBilinear(tensor, [224, 224]);
-      console.log('Resized tensor shape:', resized.shape);
-      
-      // Normalize values to [0, 1]
-      const normalized = resized.toFloat().div(tf.scalar(255));
-      
-      // Add batch dimension
-      const batched = normalized.expandDims(0) as tf.Tensor4D;
-      console.log('Final preprocessed tensor shape:', batched.shape);
-      
-      return batched;
-    });
-  };
-
   const classifyImage = async (imageData: ImageData): Promise<WasteClassification> => {
-    if (!model) {
-      throw new Error('Model not loaded');
-    }
+    const model = await loadModel(); // waits if the model is still downloading
+    setError(null);
 
-    try {
-      // Preprocess image
-      const tensor = await preprocessImage(imageData);
-      console.log('Input tensor shape:', tensor.shape);
+    const output = tf.tidy(() => {
+      const pixels = tf.browser.fromPixels(imageData);
+      // Pixel values stay 0 to 255, because the model does its own scaling.
+      const resized = tf.image.resizeBilinear(pixels, [INPUT_SIZE, INPUT_SIZE], false, true);
+      return model.predict(resized.expandDims(0)) as tf.Tensor;
+    });
+    const probabilities = Array.from(await output.data());
+    output.dispose();
 
-      // Run prediction
-      const predictions = model.predict(tensor) as tf.Tensor;
-      const probabilities = await predictions.data();
-      
-      // Get predicted class
-      const maxProbIndex = probabilities.indexOf(Math.max(...Array.from(probabilities)));
-      const predictedCategory = CATEGORY_MAPPING[maxProbIndex as keyof typeof CATEGORY_MAPPING];
-      const confidence = probabilities[maxProbIndex] * 100;
-
-      // Cleanup
-      tensor.dispose();
-      predictions.dispose();
-
-      return {
-        category: predictedCategory,
-        confidence,
-        details: CATEGORY_DETAILS[predictedCategory]
-      };
-    } catch (err) {
-      console.error('Classification error:', err);
-      throw new Error(`Failed to classify image: ${err}`);
-    }
+    const best = probabilities.indexOf(Math.max(...probabilities));
+    const category = LABELS[best];
+    return {
+      category,
+      confidence: Math.round(probabilities[best] * 100),
+      details: CATEGORY_DETAILS[category]
+    };
   };
 
-  return {
-    classifyImage,
-    isLoading,
-    error,
-    modelLoaded: !!model
-  };
+  return { classifyImage, isLoading, error };
 };
 
-
-// Helper function remains the same
 export const getImageDataFromFile = async (file: File): Promise<ImageData> => {
   return new Promise((resolve, reject) => {
     if (!file.type.startsWith('image/')) {
@@ -189,8 +119,9 @@ export const getImageDataFromFile = async (file: File): Promise<ImageData> => {
       URL.revokeObjectURL(url);
       
       const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
+      const scale = Math.min(1, MAX_PHOTO_SIDE / Math.max(img.width, img.height));
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
       const ctx = canvas.getContext('2d');
       
       if (!ctx) {
@@ -198,14 +129,10 @@ export const getImageDataFromFile = async (file: File): Promise<ImageData> => {
         return;
       }
 
-      ctx.drawImage(img, 0, 0);
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       try {
-        const imageData = ctx.getImageData(0, 0, img.width, img.height);
-        console.log('Image data extracted:', {
-          width: imageData.width,
-          height: imageData.height
-        });
-        resolve(imageData);
+        resolve(ctx.getImageData(0, 0, canvas.width, canvas.height));
       } catch (err) {
         reject(new Error('Failed to extract image data: ' + (err instanceof Error ? err.message : 'Unknown error')));
       }
